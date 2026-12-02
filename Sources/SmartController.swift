@@ -339,7 +339,12 @@ final class SmartController: NSObject {
         }
 
         var fullscreen = dockFs
-        if accessibilityTimer != nil, displayOptionsEnabled, externalDisplay == nil, isPlaying,
+        // Keep the fallback for the first paused snapshot so a still-fullscreen
+        // player can refresh its restored menu preference without changing focus.
+        let wasPlayingInSameApp = lastSnapshot?.decision.shouldHide == true
+            && lastSnapshot?.appKitFrontPID?.rawValue == pid
+        if accessibilityTimer != nil, displayOptionsEnabled, externalDisplay == nil,
+           isPlaying || wasPlayingInSameApp,
            let pid,
            let display = PlaybackDisplays.externalFullscreenWindow(of: pid)
         {
