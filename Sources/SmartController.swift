@@ -290,7 +290,9 @@ final class SmartController: NSObject {
 
     private func onDesktopArrival() {
         overrule = .auto
-        menuBar.resetToVisible()
+        if displaySettings.scope == .all {
+            menuBar.resetToVisible()
+        }
     }
 
     private func refreshFSOwner(pid: pid_t) {
@@ -374,7 +376,9 @@ final class SmartController: NSObject {
         menuBar.apply(
             shouldHide: snap.effectiveShouldHide && (!scoped || snap.decision.shouldHide),
             isFullScreen: snap.dockFs.isFullScreen,
-            target: scoped ? .player(snap.appKitFrontBundle) : .system,
+            target: scoped
+                ? .player(bundle: snap.appKitFrontBundle, playbackPID: snap.isPlaying ? snap.nowPlayingPID : nil)
+                : .system,
         )
         logSnapshot(snap, trigger: trigger)
     }
