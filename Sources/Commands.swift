@@ -34,13 +34,19 @@ func runForeground() {
         )
     print("houdini \(version) running (mode=\(mode.rawValue)). Press Ctrl-C to quit.")
 
-    let current = CurrentController(mode: mode, menuBar: menuBar)
+    let playbackDisplays = PlaybackDisplays()
+    playbackDisplays.start()
+    let current = CurrentController(mode: mode, menuBar: menuBar) { mode, menuBar in
+        defaultOpsFactory(mode, menuBar, playbackDisplays: playbackDisplays)
+    }
     current.start()
 
     let signalSources = installSignalHandlers {
         current.shutdown()
+        playbackDisplays.stop()
     }
     let reloadSource = installReloadHandler {
+        playbackDisplays.reloadManualDim()
         current.reload()
     }
 
@@ -68,7 +74,7 @@ final class CurrentController {
         mode: Mode,
         menuBar: MenuBarToggling,
         opsFactory: @escaping @MainActor (Mode, MenuBarToggling)
-            -> ControllerOps = defaultOpsFactory,
+            -> ControllerOps = { defaultOpsFactory($0, $1) },
         modeReader: @escaping () -> Mode = ModeState.read,
         overridesReader: @escaping () -> AppOverrides = AppOverridesState.read,
     ) {
@@ -126,9 +132,13 @@ final class CurrentController {
 }
 
 @MainActor
-func defaultOpsFactory(_ mode: Mode, _ menuBar: MenuBarToggling) -> ControllerOps {
+private func defaultOpsFactory(
+    _ mode: Mode,
+    _ menuBar: MenuBarToggling,
+    playbackDisplays: PlaybackDisplays = PlaybackDisplays(),
+) -> ControllerOps {
     switch mode {
-    case .smart: makeSmartOps(menuBar: menuBar)
+    case .smart: makeSmartOps(menuBar: menuBar, playbackDisplays: playbackDisplays)
     case .fixed: makeFixedOps(menuBar: menuBar)
     }
 }
@@ -141,11 +151,15 @@ struct ControllerOps {
 }
 
 @MainActor
-private func makeSmartOps(menuBar: MenuBarToggling) -> ControllerOps {
+private func makeSmartOps(
+    menuBar: MenuBarToggling,
+    playbackDisplays: PlaybackDisplays,
+) -> ControllerOps {
     let artifacts = locateArtifacts()
     let controller = SmartController(
         menuBar: menuBar,
         nowPlayingReprime: { fetchNowPlayingOnce(artifacts: artifacts) },
+        playbackDisplays: playbackDisplays,
     )
     let adapter = AdapterClient(
         artifacts: artifacts,
@@ -336,6 +350,55 @@ func runDisplaySetting<Value: RawRepresentable>(
     exit(0)
 }
 
+@MainActor
+func runManualDisplayDim(args: [String]) -> Never {
+    if args == ["list"] {
+        PlaybackDisplays.listDisplays(includeBuiltIn: true)
+        exit(0)
+    }
+
+    let clearAll = args == ["off"]
+    var update: (id: UUID, percent: Int)?
+    if !args.isEmpty, !clearAll {
+        guard args.count == 2, let id = UUID(uuidString: args[0]),
+              let percent = Int(args[1]), percent == 0 || ManualDisplayDim.percentRange.contains(percent)
+        else { die("usage: houdini dim [list|off|UUID 0...95]") }
+        update = (id, percent)
+    }
+
+    guard let url = subsystemSupportURL("display-dim.json") else {
+        die("cannot locate Application Support")
+    }
+    do {
+        var settings = clearAll ? [:] : try ManualDisplayDim.read(from: url)
+        if args.isEmpty {
+            if settings.isEmpty { print("manual display dimming is off") }
+            for (id, percent) in settings.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
+                print("\(id.uuidString)  \(percent)%")
+            }
+            exit(0)
+        }
+
+        if let update {
+            settings[update.id] = update.percent == 0 ? nil : update.percent
+        }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(settings).write(to: url, options: .atomic)
+    } catch {
+        die("could not update manual display dimming: \(error)")
+    }
+
+    if let update {
+        print("display \(update.id.uuidString): \(update.percent)% dimming")
+    } else {
+        print("manual display dimming is off")
+    }
+    if probeDaemonRunning(), !signalDaemonReload() {
+        die("setting saved; restart houdini to apply")
+    }
+    exit(0)
+}
+
 // MARK: - deny
 
 @MainActor
@@ -516,6 +579,10 @@ func usage() {
       houdini displays list                 List external display UUIDs and names.
       houdini shade [off|dim|black]    Shade other screens during external fullscreen
                                       playback (default: off).
+      houdini dim                    Show saved manual dim settings.
+      houdini dim list               List display UUIDs, including the built-in display.
+      houdini dim UUID 0...95        Set a black overlay over one display; 0 removes it.
+      houdini dim off                Remove all manual display overlays.
       houdini deny              List bundle IDs that won't trigger
                                 auto-hide even when all gates would
                                 otherwise pass.
