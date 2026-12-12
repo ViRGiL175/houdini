@@ -34,15 +34,15 @@ enum DisplayScope: RawRepresentable, Equatable {
 }
 
 enum OtherScreenShade: String {
-    case off, dim, black
+    case off, builtin, dim, black
 }
 
 struct DisplaySettings: Equatable {
     var scope: DisplayScope = .all
-    var shade: OtherScreenShade = .off
+    var shade: OtherScreenShade = .builtin
 
     static func read() -> Self {
-        Self(scope: read("displays", default: .all), shade: read("shade", default: .off))
+        Self(scope: read("displays", default: .all), shade: read("shade", default: .builtin))
     }
 
     static func read<Value: RawRepresentable>(_ key: String, default fallback: Value) -> Value
@@ -55,6 +55,38 @@ struct DisplaySettings: Equatable {
     }
 }
 
+enum ManualDisplayDim {
+    static let percentRange = 1 ... 95
+
+    static var url: URL? { subsystemSupportURL("display-dim.json") }
+
+    static func write(_ settings: [UUID: Int], to url: URL) throws {
+        if settings.isEmpty {
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch CocoaError.fileNoSuchFile {
+                return
+            }
+            return
+        }
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+        )
+        try JSONEncoder().encode(settings).write(to: url, options: .atomic)
+    }
+
+    static func read(from url: URL) throws -> [UUID: Int] {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch CocoaError.fileReadNoSuchFile {
+            return [:]
+        }
+        let settings = try JSONDecoder().decode([UUID: Int].self, from: data)
+        return settings.filter { percentRange.contains($0.value) }
+    }
+}
+
 extension NSScreen {
     var displayID: CGDirectDisplayID? {
         (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
@@ -62,8 +94,22 @@ extension NSScreen {
 }
 
 @MainActor
-final class PlaybackDisplays {
+final class PlaybackDisplays: NSObject {
+    private var manualDim: [UUID: Int] = [:]
+    private var connectedExternalDisplays: Set<UUID>?
+    private var ignoredManualFile: Data?
+    private var playbackShade: OtherScreenShade = .off
+    private var playbackDisplay: CGDirectDisplayID?
     private var panels: [CGDirectDisplayID: NSPanel] = [:]
+    var onManualReset: (() -> Void)?
+
+    func effectiveDisplaySettings() -> DisplaySettings {
+        var settings = DisplaySettings.read()
+        if !manualDim.isEmpty {
+            settings.shade = .off
+        }
+        return settings
+    }
 
     /// AX and Core Graphics use global coordinates from the top left.
     /// NSScreen.frame, used to position the panels below, uses AppKit coordinates.
@@ -135,42 +181,118 @@ final class PlaybackDisplays {
         return nil
     }
 
-    static func listExternalDisplays() {
+    static func listDisplays(includeBuiltIn: Bool) {
         for screen in NSScreen.screens {
-            guard let id = screen.displayID, CGDisplayIsBuiltin(id) == 0,
-                  let uuid = DisplayScope.uuid(of: id) else { continue }
+            guard let id = screen.displayID,
+                  includeBuiltIn || CGDisplayIsBuiltin(id) == 0,
+                  let uuid = DisplayScope.uuid(of: id)
+            else { continue }
             print("\(uuid.uuidString)  \(screen.localizedName)")
         }
     }
 
-    func clear() {
-        BuiltInBacklight.shared.restore()
-        for panel in panels.values {
-            panel.orderOut(nil)
+    func start() {
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screensDidChange),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+        )
+        connectedExternalDisplays = Self.externalDisplayUUIDs()
+        resetManualDim()
+    }
+
+    @objc private func screensDidChange() {
+        let current = Self.externalDisplayUUIDs()
+        let disconnected = connectedExternalDisplays.map { !$0.isSubset(of: current) } ?? false
+        connectedExternalDisplays = current
+        if disconnected, !manualDim.isEmpty {
+            resetManualDim()
+            onManualReset?()
         }
-        panels.removeAll()
+        render()
+    }
+
+    private static func externalDisplayUUIDs() -> Set<UUID> {
+        Set(NSScreen.screens.compactMap { screen in
+            guard let id = screen.displayID, CGDisplayIsBuiltin(id) == 0 else { return nil }
+            return DisplayScope.uuid(of: id)
+        })
+    }
+
+    private func resetManualDim() {
+        manualDim = [:]
+        guard let url = ManualDisplayDim.url else { return }
+        // If a stale request cannot be removed, don't apply it on the next SIGHUP.
+        ignoredManualFile = try? Data(contentsOf: url)
+        do {
+            try ManualDisplayDim.write([:], to: url)
+            ignoredManualFile = nil
+        } catch {
+            warn("could not clear manual display dim settings: \(error)")
+        }
+    }
+
+    func reloadManualDim() {
+        if let url = ManualDisplayDim.url {
+            do {
+                if let ignoredManualFile, (try? Data(contentsOf: url)) == ignoredManualFile {
+                    manualDim = [:]
+                } else {
+                    ignoredManualFile = nil
+                    manualDim = try ManualDisplayDim.read(from: url)
+                }
+            } catch {
+                manualDim = [:]
+                warn("ignoring invalid manual display dim settings: \(error)")
+            }
+        }
+    }
+
+    func stop() {
+        NotificationCenter.default.removeObserver(self)
+        resetManualDim()
+        update(shade: .off, playbackDisplay: nil)
     }
 
     func update(shade: OtherScreenShade, playbackDisplay: CGDirectDisplayID?) {
-        guard shade != .off, let playbackDisplay else {
-            clear()
-            return
+        playbackShade = shade
+        self.playbackDisplay = playbackDisplay
+        if manualDim.isEmpty {
+            render()
         }
+    }
 
+    func render() {
         let screens = NSScreen.screens
-        guard screens.contains(where: { $0.displayID == playbackDisplay }) else {
-            clear()
-            return
-        }
-        if shade != .dim {
-            BuiltInBacklight.shared.restore()
-        }
+        let manual = !manualDim.isEmpty
+        let shade = !manual && playbackDisplay != nil
+            && screens.contains { $0.displayID == playbackDisplay } ? playbackShade : .off
+        var backlight: (display: CGDirectDisplayID, fraction: Float)?
         var active = Set<CGDirectDisplayID>()
         for screen in screens {
-            guard let id = screen.displayID, id != playbackDisplay else { continue }
-            if shade == .dim, CGDisplayIsBuiltin(id) != 0 {
-                BuiltInBacklight.shared.dim(id)
-                continue
+            guard let id = screen.displayID else { continue }
+
+            let isBuiltIn = CGDisplayIsBuiltin(id) != 0
+            let opacity: CGFloat
+            if manual {
+                guard CGDisplayIsInMirrorSet(id) == 0,
+                      CGDisplayIsInHWMirrorSet(id) == 0,
+                      let uuid = DisplayScope.uuid(of: id),
+                      let percent = manualDim[uuid]
+                else { continue }
+                if isBuiltIn {
+                    backlight = (id, Float(100 - percent) / 100)
+                    continue
+                }
+                opacity = CGFloat(percent) / 100
+            } else {
+                guard shade != .off, id != playbackDisplay else { continue }
+                if isBuiltIn, shade == .builtin || shade == .dim {
+                    backlight = (id, 0.25)
+                    continue
+                }
+                guard shade != .builtin else { continue }
+                opacity = shade == .dim ? 0.75 : 1
             }
             active.insert(id)
             let panel: NSPanel
@@ -199,10 +321,17 @@ final class PlaybackDisplays {
             if panel.frame != screen.frame {
                 panel.setFrame(screen.frame, display: true)
             }
-            panel.alphaValue = shade == .dim ? 0.75 : 1
+            if panel.alphaValue != opacity {
+                panel.alphaValue = opacity
+            }
             if !panel.isVisible {
                 panel.orderFrontRegardless()
             }
+        }
+        if let backlight {
+            BuiltInBacklight.shared.dim(backlight.display, fraction: backlight.fraction)
+        } else {
+            BuiltInBacklight.shared.restore()
         }
         for id in panels.keys.filter({ !active.contains($0) }) {
             panels.removeValue(forKey: id)?.orderOut(nil)

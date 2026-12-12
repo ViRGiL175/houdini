@@ -19,7 +19,7 @@ final class BuiltInBacklight {
         let dimmed: Float
 
         func restore(read: () -> Float?, write: (Float) -> Bool) -> Bool {
-            // Auto-brightness may drift during playback. Only the saved pre-playback
+            // Auto-brightness may drift during playback. Only the saved pre-dim
             // level tells us that it is safe to discard the recovery record.
             let tolerance: Float = 0.001
             guard let current = read() else { return false }
@@ -63,11 +63,19 @@ final class BuiltInBacklight {
         return value
     }
 
-    func dim(_ display: CGDirectDisplayID) {
-        guard change == nil, CGDisplayIsBuiltin(display) != 0, let write, let url,
-              let id = DisplayScope.uuid(of: display), let previous = level(on: display)
+    func dim(_ display: CGDirectDisplayID, fraction: Float) {
+        guard CGDisplayIsBuiltin(display) != 0, let write, let url,
+              let id = DisplayScope.uuid(of: display)
         else { return }
-        let record = Change(screen: id, previous: previous, dimmed: previous * 0.25)
+        if let change, change.screen != id {
+            restore()
+            guard self.change == nil else { return }
+        }
+        guard let previous = change?.previous ?? level(on: display) else { return }
+
+        // Reuse the pre-dim brightness when manual and automatic modes hand over.
+        let record = Change(screen: id, previous: previous, dimmed: previous * fraction)
+        guard change?.dimmed != record.dimmed else { return }
         do {
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(),

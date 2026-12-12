@@ -22,7 +22,7 @@ MainActor.assumeIsolated {
         runMode(args: Array(args.dropFirst()))
     case "displays":
         if args == ["displays", "list"] {
-            PlaybackDisplays.listExternalDisplays()
+            PlaybackDisplays.listDisplays(includeBuiltIn: false)
             exit(0)
         }
         runDisplaySetting(
@@ -35,9 +35,11 @@ MainActor.assumeIsolated {
         runDisplaySetting(
             cmd,
             args: Array(args.dropFirst()),
-            default: OtherScreenShade.off,
-            choices: "off|dim|black",
+            default: OtherScreenShade.builtin,
+            choices: "off|builtin|dim|black",
         )
+    case "dim":
+        runManualDisplayDim(args: Array(args.dropFirst()))
     case "deny":
         runDeny(args: Array(args.dropFirst()))
     case "status":

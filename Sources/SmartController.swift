@@ -117,7 +117,7 @@ final class SmartController: NSObject {
 
     private var lastSnapshot: Snapshot?
     private var accessibilityTimer: Timer?
-    private let playbackDisplays = PlaybackDisplays()
+    private let playbackDisplays: PlaybackDisplays
     private var displaySettings = DisplaySettings()
     private var externalDisplay: CGDirectDisplayID?
     private let accessibilityFullScreen = AccessibilityFullScreenProvider()
@@ -138,10 +138,12 @@ final class SmartController: NSObject {
         menuBar: MenuBarToggling,
         frontmostProvider: FrontmostAppProvider = WorkspaceFrontmostAppProvider(),
         nowPlayingReprime: (@MainActor () -> NowPlayingSnapshot?)? = nil,
+        playbackDisplays: PlaybackDisplays = PlaybackDisplays(),
     ) {
         self.menuBar = menuBar
         self.frontmostProvider = frontmostProvider
         self.nowPlayingReprime = nowPlayingReprime
+        self.playbackDisplays = playbackDisplays
         super.init()
     }
 
@@ -183,7 +185,7 @@ final class SmartController: NSObject {
     func stop() {
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
-        playbackDisplays.clear()
+        playbackDisplays.update(shade: .off, playbackDisplay: nil)
         accessibilityTimer?.invalidate()
         accessibilityTimer = nil
         dockSpaceWatcher.stop()
@@ -241,7 +243,6 @@ final class SmartController: NSObject {
     }
 
     @objc private func onDisplaysChange() {
-        playbackDisplays.clear()
         evaluate(trigger: .displays)
     }
 
@@ -327,7 +328,7 @@ final class SmartController: NSObject {
     private func evaluate(trigger: EvalTrigger, force: Bool = false) {
         externalDisplay = nil
         let pid = frontmostProvider.frontmostApp?.pid
-        let displayOptionsEnabled = displaySettings != DisplaySettings()
+        let displayOptionsEnabled = displaySettings.scope != .all || displaySettings.shade != .off
         if accessibilityTimer != nil,
            let window = accessibilityFullScreen.state(
                for: pid,
