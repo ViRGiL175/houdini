@@ -101,6 +101,15 @@ final class PlaybackDisplays: NSObject {
     private var playbackShade: OtherScreenShade = .off
     private var playbackDisplay: CGDirectDisplayID?
     private var panels: [CGDirectDisplayID: NSPanel] = [:]
+    var onManualReset: (() -> Void)?
+
+    func effectiveDisplaySettings() -> DisplaySettings {
+        var settings = DisplaySettings.read()
+        if !manualDim.isEmpty {
+            settings.shade = .off
+        }
+        return settings
+    }
 
     /// AX and Core Graphics use global coordinates from the top left.
     /// NSScreen.frame, used to position the panels below, uses AppKit coordinates.
@@ -194,10 +203,12 @@ final class PlaybackDisplays: NSObject {
 
     @objc private func screensDidChange() {
         let current = Self.externalDisplayUUIDs()
-        if let previous = connectedExternalDisplays, !previous.isSubset(of: current) {
-            resetManualDim()
-        }
+        let disconnected = connectedExternalDisplays.map { !$0.isSubset(of: current) } ?? false
         connectedExternalDisplays = current
+        if disconnected, !manualDim.isEmpty {
+            resetManualDim()
+            onManualReset?()
+        }
         render()
     }
 
@@ -235,7 +246,6 @@ final class PlaybackDisplays: NSObject {
                 warn("ignoring invalid manual display dim settings: \(error)")
             }
         }
-        render()
     }
 
     func stop() {
@@ -247,13 +257,16 @@ final class PlaybackDisplays: NSObject {
     func update(shade: OtherScreenShade, playbackDisplay: CGDirectDisplayID?) {
         playbackShade = shade
         self.playbackDisplay = playbackDisplay
-        render()
+        if manualDim.isEmpty {
+            render()
+        }
     }
 
-    private func render() {
+    func render() {
         let screens = NSScreen.screens
-        let shade = screens.contains { $0.displayID == playbackDisplay } && playbackDisplay != nil
-            ? playbackShade : .off
+        let manual = !manualDim.isEmpty
+        let shade = !manual && playbackDisplay != nil
+            && screens.contains { $0.displayID == playbackDisplay } ? playbackShade : .off
         var backlight: (display: CGDirectDisplayID, fraction: Float)?
         var active = Set<CGDirectDisplayID>()
         for screen in screens {
@@ -261,12 +274,12 @@ final class PlaybackDisplays: NSObject {
 
             let isBuiltIn = CGDisplayIsBuiltin(id) != 0
             let opacity: CGFloat
-            if !manualDim.isEmpty,
-               CGDisplayIsInMirrorSet(id) == 0,
-               CGDisplayIsInHWMirrorSet(id) == 0,
-               let uuid = DisplayScope.uuid(of: id),
-               let percent = manualDim[uuid]
-            {
+            if manual {
+                guard CGDisplayIsInMirrorSet(id) == 0,
+                      CGDisplayIsInHWMirrorSet(id) == 0,
+                      let uuid = DisplayScope.uuid(of: id),
+                      let percent = manualDim[uuid]
+                else { continue }
                 if isBuiltIn {
                     backlight = (id, Float(100 - percent) / 100)
                     continue

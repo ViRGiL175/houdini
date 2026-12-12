@@ -35,10 +35,16 @@ func runForeground() {
     print("houdini \(version) running (mode=\(mode.rawValue)). Press Ctrl-C to quit.")
 
     let playbackDisplays = PlaybackDisplays()
+    let current = CurrentController(
+        mode: mode,
+        menuBar: menuBar,
+        opsFactory: { mode, menuBar in
+            defaultOpsFactory(mode, menuBar, playbackDisplays: playbackDisplays)
+        },
+        displaySettingsReader: { playbackDisplays.effectiveDisplaySettings() },
+    )
+    playbackDisplays.onManualReset = { [weak current] in current?.reload() }
     playbackDisplays.start()
-    let current = CurrentController(mode: mode, menuBar: menuBar) { mode, menuBar in
-        defaultOpsFactory(mode, menuBar, playbackDisplays: playbackDisplays)
-    }
     current.start()
 
     let signalSources = installSignalHandlers {
@@ -48,6 +54,7 @@ func runForeground() {
     let reloadSource = installReloadHandler {
         playbackDisplays.reloadManualDim()
         current.reload()
+        playbackDisplays.render()
     }
 
     withExtendedLifetime((signalSources, reloadSource, activity)) {
@@ -66,6 +73,7 @@ final class CurrentController {
     private let opsFactory: @MainActor (Mode, MenuBarToggling) -> ControllerOps
     private let modeReader: () -> Mode
     private let overridesReader: () -> AppOverrides
+    private let displaySettingsReader: () -> DisplaySettings
     private(set) var mode: Mode
     private var cachedOverrides: AppOverrides
     private var ops: ControllerOps
@@ -77,18 +85,20 @@ final class CurrentController {
             -> ControllerOps = { defaultOpsFactory($0, $1) },
         modeReader: @escaping () -> Mode = ModeState.read,
         overridesReader: @escaping () -> AppOverrides = AppOverridesState.read,
+        displaySettingsReader: @escaping () -> DisplaySettings = DisplaySettings.read,
     ) {
         self.mode = mode
         self.menuBar = menuBar
         self.opsFactory = opsFactory
         self.modeReader = modeReader
         self.overridesReader = overridesReader
+        self.displaySettingsReader = displaySettingsReader
         cachedOverrides = .empty
         ops = opsFactory(mode, menuBar)
     }
 
     func start() {
-        ops.updateDisplaySettings(DisplaySettings.read())
+        ops.updateDisplaySettings(displaySettingsReader())
         ops.start()
         cachedOverrides = overridesReader()
         ops.updateOverrides(cachedOverrides)
@@ -107,13 +117,13 @@ final class CurrentController {
             menuBar.resetToVisible()
             mode = newMode
             ops = opsFactory(newMode, menuBar)
-            ops.updateDisplaySettings(DisplaySettings.read())
+            ops.updateDisplaySettings(displaySettingsReader())
             ops.start()
             ops.updateOverrides(newOverrides)
             cachedOverrides = newOverrides
             return
         }
-        ops.updateDisplaySettings(DisplaySettings.read())
+        ops.updateDisplaySettings(displaySettingsReader())
         if newOverrides != cachedOverrides {
             let oldCount = cachedOverrides.deny.count
             let newCount = newOverrides.deny.count
@@ -269,6 +279,10 @@ func runStatus() -> Never {
     let displays = DisplaySettings.read()
     print("displays:        \(displays.scope.rawValue)")
     print("shade:           \(displays.shade.rawValue)")
+    let manualDim = ManualDisplayDim.url.flatMap { try? ManualDisplayDim.read(from: $0) } ?? [:]
+    if daemonRunning, !manualDim.isEmpty {
+        print("dimming:         manual (playback shading suspended)")
+    }
     print("hotkey:         \(hotkeyState)")
     let denyCount = AppOverridesState.read().deny.count
     if denyCount > 0 {
@@ -340,6 +354,11 @@ func runDisplaySetting<Value: RawRepresentable>(
             withIntermediateDirectories: true,
         )
         try value.rawValue.write(to: url, atomically: true, encoding: .utf8)
+        if key == "shade", value.rawValue != OtherScreenShade.off.rawValue,
+           let manualURL = ManualDisplayDim.url
+        {
+            try ManualDisplayDim.write([:], to: manualURL)
+        }
     } catch {
         die("could not write \(key): \(error)")
     }
@@ -584,10 +603,12 @@ func usage() {
       houdini shade [off|builtin|dim|black]
                                 Shade screens during external fullscreen playback.
                                 Default: dim only the built-in display (builtin).
+                                Selecting an automatic mode ends manual dimming.
       houdini dim                    Show manual dim settings for this session.
       houdini dim list               List display UUIDs, including the built-in display.
       houdini dim UUID 0...95        Dim one display; 0 returns it to automatic control.
                                      Built-in: backlight. External: black overlay.
+                                     Manual dimming suspends playback shading.
       houdini dim off                Return all displays to automatic control.
       houdini deny              List bundle IDs that won't trigger
                                 auto-hide even when all gates would
