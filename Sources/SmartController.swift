@@ -243,7 +243,6 @@ final class SmartController: NSObject {
     }
 
     @objc private func onDisplaysChange() {
-        playbackDisplays.update(shade: .off, playbackDisplay: nil)
         evaluate(trigger: .displays)
     }
 
@@ -329,7 +328,7 @@ final class SmartController: NSObject {
     private func evaluate(trigger: EvalTrigger, force: Bool = false) {
         externalDisplay = nil
         let pid = frontmostProvider.frontmostApp?.pid
-        let displayOptionsEnabled = displaySettings != DisplaySettings()
+        let displayOptionsEnabled = displaySettings.scope != .all || displaySettings.shade != .off
         if accessibilityTimer != nil,
            let window = accessibilityFullScreen.state(
                for: pid,

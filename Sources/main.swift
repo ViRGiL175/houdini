@@ -35,8 +35,8 @@ MainActor.assumeIsolated {
         runDisplaySetting(
             cmd,
             args: Array(args.dropFirst()),
-            default: OtherScreenShade.off,
-            choices: "off|dim|black",
+            default: OtherScreenShade.builtin,
+            choices: "off|builtin|dim|black",
         )
     case "dim":
         runManualDisplayDim(args: Array(args.dropFirst()))

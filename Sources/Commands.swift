@@ -366,7 +366,12 @@ func runManualDisplayDim(args: [String]) -> Never {
         update = (id, percent)
     }
 
-    guard let url = subsystemSupportURL("display-dim.json") else {
+    let daemonRunning = probeDaemonRunning()
+    if update != nil, !daemonRunning {
+        die("start Houdini before setting manual display dimming")
+    }
+
+    guard let url = ManualDisplayDim.url else {
         die("cannot locate Application Support")
     }
     do {
@@ -382,8 +387,7 @@ func runManualDisplayDim(args: [String]) -> Never {
         if let update {
             settings[update.id] = update.percent == 0 ? nil : update.percent
         }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(settings).write(to: url, options: .atomic)
+        try ManualDisplayDim.write(settings, to: url)
     } catch {
         die("could not update manual display dimming: \(error)")
     }
@@ -393,8 +397,8 @@ func runManualDisplayDim(args: [String]) -> Never {
     } else {
         print("manual display dimming is off")
     }
-    if probeDaemonRunning(), !signalDaemonReload() {
-        die("setting saved; restart houdini to apply")
+    if daemonRunning, !signalDaemonReload() {
+        die("could not apply manual dimming: Houdini did not reload")
     }
     exit(0)
 }
@@ -577,12 +581,14 @@ func usage() {
                                 reload.
       houdini displays [all|external|UUID]  Smart mode menu-bar scope (default: all).
       houdini displays list                 List external display UUIDs and names.
-      houdini shade [off|dim|black]    Shade other screens during external fullscreen
-                                      playback (default: off).
-      houdini dim                    Show saved manual dim settings.
+      houdini shade [off|builtin|dim|black]
+                                Shade screens during external fullscreen playback.
+                                Default: dim only the built-in display (builtin).
+      houdini dim                    Show manual dim settings for this session.
       houdini dim list               List display UUIDs, including the built-in display.
-      houdini dim UUID 0...95        Set a black overlay over one display; 0 removes it.
-      houdini dim off                Remove all manual display overlays.
+      houdini dim UUID 0...95        Dim one display; 0 returns it to automatic control.
+                                     Built-in: backlight. External: black overlay.
+      houdini dim off                Return all displays to automatic control.
       houdini deny              List bundle IDs that won't trigger
                                 auto-hide even when all gates would
                                 otherwise pass.

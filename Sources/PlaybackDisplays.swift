@@ -34,15 +34,15 @@ enum DisplayScope: RawRepresentable, Equatable {
 }
 
 enum OtherScreenShade: String {
-    case off, dim, black
+    case off, builtin, dim, black
 }
 
 struct DisplaySettings: Equatable {
     var scope: DisplayScope = .all
-    var shade: OtherScreenShade = .off
+    var shade: OtherScreenShade = .builtin
 
     static func read() -> Self {
-        Self(scope: read("displays", default: .all), shade: read("shade", default: .off))
+        Self(scope: read("displays", default: .all), shade: read("shade", default: .builtin))
     }
 
     static func read<Value: RawRepresentable>(_ key: String, default fallback: Value) -> Value
@@ -57,6 +57,23 @@ struct DisplaySettings: Equatable {
 
 enum ManualDisplayDim {
     static let percentRange = 1 ... 95
+
+    static var url: URL? { subsystemSupportURL("display-dim.json") }
+
+    static func write(_ settings: [UUID: Int], to url: URL) throws {
+        if settings.isEmpty {
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch CocoaError.fileNoSuchFile {
+                return
+            }
+            return
+        }
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+        )
+        try JSONEncoder().encode(settings).write(to: url, options: .atomic)
+    }
 
     static func read(from url: URL) throws -> [UUID: Int] {
         let data: Data
@@ -79,6 +96,8 @@ extension NSScreen {
 @MainActor
 final class PlaybackDisplays: NSObject {
     private var manualDim: [UUID: Int] = [:]
+    private var connectedExternalDisplays: Set<UUID>?
+    private var ignoredManualFile: Data?
     private var playbackShade: OtherScreenShade = .off
     private var playbackDisplay: CGDirectDisplayID?
     private var panels: [CGDirectDisplayID: NSPanel] = [:]
@@ -165,20 +184,55 @@ final class PlaybackDisplays: NSObject {
 
     func start() {
         NotificationCenter.default.addObserver(
-            self, selector: #selector(render),
+            self, selector: #selector(screensDidChange),
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil,
         )
-        reloadManualDim()
+        connectedExternalDisplays = Self.externalDisplayUUIDs()
+        resetManualDim()
+    }
+
+    @objc private func screensDidChange() {
+        let current = Self.externalDisplayUUIDs()
+        if let previous = connectedExternalDisplays, !previous.isSubset(of: current) {
+            resetManualDim()
+        }
+        connectedExternalDisplays = current
+        render()
+    }
+
+    private static func externalDisplayUUIDs() -> Set<UUID> {
+        Set(NSScreen.screens.compactMap { screen in
+            guard let id = screen.displayID, CGDisplayIsBuiltin(id) == 0 else { return nil }
+            return DisplayScope.uuid(of: id)
+        })
+    }
+
+    private func resetManualDim() {
+        manualDim = [:]
+        guard let url = ManualDisplayDim.url else { return }
+        // If a stale request cannot be removed, don't apply it on the next SIGHUP.
+        ignoredManualFile = try? Data(contentsOf: url)
+        do {
+            try ManualDisplayDim.write([:], to: url)
+            ignoredManualFile = nil
+        } catch {
+            warn("could not clear manual display dim settings: \(error)")
+        }
     }
 
     func reloadManualDim() {
-        if let url = subsystemSupportURL("display-dim.json") {
+        if let url = ManualDisplayDim.url {
             do {
-                manualDim = try ManualDisplayDim.read(from: url)
+                if let ignoredManualFile, (try? Data(contentsOf: url)) == ignoredManualFile {
+                    manualDim = [:]
+                } else {
+                    ignoredManualFile = nil
+                    manualDim = try ManualDisplayDim.read(from: url)
+                }
             } catch {
                 manualDim = [:]
-                Log.general.warning("Ignoring invalid manual display dim settings: \(error.localizedDescription, privacy: .public)")
+                warn("ignoring invalid manual display dim settings: \(error)")
             }
         }
         render()
@@ -186,7 +240,7 @@ final class PlaybackDisplays: NSObject {
 
     func stop() {
         NotificationCenter.default.removeObserver(self)
-        manualDim = [:]
+        resetManualDim()
         update(shade: .off, playbackDisplay: nil)
     }
 
@@ -196,15 +250,16 @@ final class PlaybackDisplays: NSObject {
         render()
     }
 
-    @objc private func render() {
+    private func render() {
         let screens = NSScreen.screens
         let shade = screens.contains { $0.displayID == playbackDisplay } && playbackDisplay != nil
             ? playbackShade : .off
-        var builtInToDim: CGDirectDisplayID?
+        var backlight: (display: CGDirectDisplayID, fraction: Float)?
         var active = Set<CGDirectDisplayID>()
         for screen in screens {
             guard let id = screen.displayID else { continue }
 
+            let isBuiltIn = CGDisplayIsBuiltin(id) != 0
             let opacity: CGFloat
             if !manualDim.isEmpty,
                CGDisplayIsInMirrorSet(id) == 0,
@@ -212,15 +267,18 @@ final class PlaybackDisplays: NSObject {
                let uuid = DisplayScope.uuid(of: id),
                let percent = manualDim[uuid]
             {
-                // A manual overlay overrides playback shading, rather than stacking
-                // two black layers or applying a second dim via the backlight.
+                if isBuiltIn {
+                    backlight = (id, Float(100 - percent) / 100)
+                    continue
+                }
                 opacity = CGFloat(percent) / 100
             } else {
                 guard shade != .off, id != playbackDisplay else { continue }
-                if shade == .dim, CGDisplayIsBuiltin(id) != 0 {
-                    builtInToDim = id
+                if isBuiltIn, shade == .builtin || shade == .dim {
+                    backlight = (id, 0.25)
                     continue
                 }
+                guard shade != .builtin else { continue }
                 opacity = shade == .dim ? 0.75 : 1
             }
             active.insert(id)
@@ -257,8 +315,8 @@ final class PlaybackDisplays: NSObject {
                 panel.orderFrontRegardless()
             }
         }
-        if let builtInToDim {
-            BuiltInBacklight.shared.dim(builtInToDim)
+        if let backlight {
+            BuiltInBacklight.shared.dim(backlight.display, fraction: backlight.fraction)
         } else {
             BuiltInBacklight.shared.restore()
         }
